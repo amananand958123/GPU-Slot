@@ -1,0 +1,20 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: gpuslot
+      POSTGRES_USER: gpuslot
+      POSTGRES_PASSWORD: gpuslot
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gpuslot"]
+      interval: 3s
+      retries: 20
+  app:
+    build: ./backend
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DB_URL: jdbc:postgresql://db:5432/gpuslot
+      AGENT_TOKEN: dev-agent-token
+    ports: ["8080:8080"]
