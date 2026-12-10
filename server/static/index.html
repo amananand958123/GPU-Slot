@@ -28,7 +28,7 @@ const $ = (s) => document.querySelector(s), app = $('#app')
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 const IST = (t) => new Date(t * 1000).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true })
 const dur = (s) => { s = Math.max(0, Math.floor(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m ${String(s % 60).padStart(2, '0')}s` }
-let skew = 0, timer = null, revealed = null, logOpen = { id: null, text: '' }   // skew = server time - browser time, so countdowns follow the server clock
+let lastSig = null, lastEv = null, skew = 0, timer = null, revealed = null, logOpen = { id: null, text: '' }   // skew = server time - browser time, so countdowns follow the server clock
 
 async function api(path, body, method) {
   const r = await fetch(path, { method: method || (body === undefined ? 'GET' : 'POST'), headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
@@ -43,7 +43,7 @@ const gpuCard = (g) => !g ? '' : `<div class="card"><div class="row sp"><b>${esc
   <div><div class="row sp sm"><span>Memory</span><span>${(g.mem_used / 1024).toFixed(1)} / ${(g.mem_total / 1024).toFixed(0)} GB</span></div><div class="bar"><i style="width:${g.mem_used / g.mem_total * 100}%"></i></div></div></div>
   <p class="mu sm">Shared with other users outside this system, so free memory can be lower than the total.</p></div>`
 
-function route() { clearInterval(timer); revealed = null; logOpen = { id: null, text: '' }; const h = location.hash; const g = h.match(/^#\/g\/(.+)/)
+function route() { clearInterval(timer); lastSig = null; lastEv = null; document.title = 'GPU Slot'; revealed = null; logOpen = { id: null, text: '' }; const h = location.hash; const g = h.match(/^#\/g\/(.+)/)
   if (g) return guest(g[1]); if (h === '#/admin') return adminPage(); return home() }
 addEventListener('hashchange', route); route()
 
@@ -61,13 +61,14 @@ async function home() {
       <label>Your name<input name="name" required maxlength="80" autocomplete="name"></label>
       <label>Email<input name="email" type="email" required autocomplete="email"></label></div>
       <label style="margin-top:.8rem">What will you run?<textarea name="purpose" required rows="3" maxlength="500" placeholder="e.g. Fine-tune a 7B model with LoRA for ~2 hours"></textarea></label>
-      <div class="grid2" style="margin-top:.8rem"><label>Hours needed (max ${s.max_hours})<input name="hours" type="number" step="0.25" min="0.25" max="${s.max_hours}" value="1" required></label>
-      <label>Preferred start (optional)<input name="start" type="datetime-local"></label></div>
+      <div class="grid2" style="margin-top:.8rem"><label>Hours needed (${s.min_hours} – ${s.max_hours})<input name="hours" type="number" step="any" min="${s.min_hours}" max="${s.max_hours}" value="${Math.min(1, s.max_hours)}" required></label>
+      <label>Preferred start, IST (optional)<input name="start" type="datetime-local"></label></div>
+      <input name="website" tabindex="-1" autocomplete="off" aria-hidden="true" style="position:absolute;left:-9999px;height:0;width:0;opacity:0">
       <p class="mu sm">No account needed. You will get a private link to follow your request. Times are IST.</p>
       <button style="margin-top:.4rem">Send request</button></form>`
     $('#f').onsubmit = act(async (e) => { e.preventDefault(); const f = new FormData(e.target)
-      const st = f.get('start') ? Math.floor(new Date(f.get('start')).getTime() / 1000) : null
-      const r = await api('/api/requests', { name: f.get('name'), email: f.get('email'), purpose: f.get('purpose'), hours: +f.get('hours'), preferred_start: st })
+      const st = f.get('start') ? Math.floor(new Date(f.get('start') + ':00+05:30').getTime() / 1000) : null
+      const r = await api('/api/requests', { name: f.get('name'), email: f.get('email'), purpose: f.get('purpose'), hours: +f.get('hours'), preferred_start: st, website: f.get('website') })
       localStorage.gtoken = r.gtoken; location.hash = '#/g/' + r.gtoken }) }
   await draw().catch((e) => toast(e.message, true))
 }
@@ -75,7 +76,10 @@ async function home() {
 // ---------- guest ----------
 async function guest(g) {
   const draw = async () => { let d; try { d = await api('/api/guest/' + g) } catch (e) { app.innerHTML = `<header><a href="#/">← Home</a></header><div class="card"><h2>Link not found</h2><p class="mu">${esc(e.message)}</p></div>`; return }
-    skew = d.now - Date.now() / 1000; const L = d.lease, r = d.request
+    skew = d.now - Date.now() / 1000; alertNew(d)
+    const sig = JSON.stringify(d, (k, v) => (k === 'now' || k === 'seconds_left') ? 0 : v)
+    if (sig === lastSig) return; lastSig = sig          // nothing changed: leave the page (and any click in progress) alone
+    const L = d.lease, r = d.request
     let body = ''
     if (r.status === 'PENDING') body = `<div class="card"><span class="pill wn">Waiting for approval</span><p>The admin has your request. Keep this page's link: it is your private status page.</p><button class="s" id="cancel">Cancel request</button></div>`
     else if (r.status === 'DENIED') body = `<div class="card"><span class="pill bd">Not approved</span><p>${esc(r.deny_reason || 'No reason given.')}</p></div>`
@@ -85,6 +89,12 @@ async function guest(g) {
     wire(g, d) }
   await draw(); timer = setInterval(() => { draw().catch(() => {}) }, 3000)
 }
+const ALERT = ['started', 'ending_soon', 'grace_started', 'ended', 'unclaimed', 'limit', 'key_reissued', 'extended']
+function alertNew(d) {   // toast + browser notification for events that arrived since the last poll
+  const ids = d.events.map((e) => e.id); if (lastEv === null) { lastEv = Math.max(0, ...ids); return }
+  d.events.filter((e) => e.id > lastEv && ALERT.includes(e.kind)).reverse().forEach((e) => { toast(e.msg); document.title = '● GPU Slot'
+    if (window.Notification && Notification.permission === 'granted') new Notification('GPU Slot', { body: e.msg }) })
+  lastEv = Math.max(lastEv, ...ids) }
 const left = (L) => L.end - (Date.now() / 1000 + skew)
 function leaseView(g, d) { const L = d.lease
   const ev = d.events.length ? `<div class="card"><h2>Activity</h2><div class="list">${d.events.map((e) => `<div><span>${esc(e.msg)}</span><span class="mu sm">${IST(e.ts)}</span></div>`).join('')}</div></div>` : ''
@@ -97,7 +107,7 @@ function leaseView(g, d) { const L = d.lease
     <div class="card"><div class="row sp"><span class="pill ok">${grace ? 'Grace period' : 'Active'}</span><span class="mu sm">Ends ${IST(L.end)} IST · extensions used ${L.extensions}</span></div>
     <div class="big" id="cd">${grace ? '0m 00s' : dur(left(L))}</div>
     ${d.key_ready || revealed ? keyBox() : '<p class="mu sm">Your API key was already shown. Ask the admin to reissue if lost.</p>'}
-    <div class="row"><button class="s" id="ext2" ${L.ext_pending ? 'disabled' : ''}>${L.ext_pending ? 'Extension pending admin' : 'Request +1 hour'}</button><button class="g" id="leave2">End my slot now</button></div></div>
+    ${window.Notification && Notification.permission === 'default' ? '<p class="sm"><button class="g" id="notif">Alert me in this browser when time is almost up</button></p>' : ''}<div class="row"><button class="s" id="ext2" ${L.ext_pending ? 'disabled' : ''}>${L.ext_pending ? 'Extension pending admin' : 'Request +1 hour'}</button><button class="g" id="leave2">End my slot now</button></div></div>
     ${jobsView(d)}${ev}`
 }
 const keyHtml = (k) => `<p class="sm"><b>Copy this now. It will not be shown again.</b></p><pre>${esc(k)}</pre>
@@ -108,6 +118,7 @@ const refreshLog = async (g) => { const j = await api(`/api/guest/${g}/jobs/${lo
 const wireCopy = () => { const b = $('#cp'); if (b) b.onclick = () => navigator.clipboard.writeText(revealed).then(() => toast('Copied')) }
 function wire(g, d) {
   const on = (id, fn) => { const el = $(id); if (el) el.onclick = act(fn) }
+  on('#notif', async () => { await Notification.requestPermission(); toast('Alerts on') })
   on('#cancel', async () => { await api(`/api/guest/${g}/cancel`, {}); toast('Cancelled') })
   on('#ext', async () => toast({ granted: 'Extended by 1 hour', pending_admin: 'Sent to the admin for approval', max_extensions: 'No more extensions allowed' }[(await api(`/api/guest/${g}/answer`, { answer: 'extend' })).result]))
   on('#ext2', async () => toast({ granted: 'Extended by 1 hour', pending_admin: 'Sent to the admin for approval', max_extensions: 'No more extensions allowed' }[(await api(`/api/guest/${g}/answer`, { answer: 'extend' })).result]))
@@ -125,25 +136,37 @@ async function adminPage() {
   const draw = async () => { let b
     try { b = await api('/api/admin/board') } catch (e) { if (e.status === 401) return login(); throw e }
     skew = b.now - Date.now() / 1000
+    const sig = JSON.stringify(b, (k, v) => (k === 'now' || k === 'gpu' || k === 'seconds_left') ? 0 : v)
+    if (sig === lastSig && $('#gpu')) { $('#gpu').innerHTML = gpuCard(b.gpu); return }
+    lastSig = sig
     const act_ = b.leases.filter((l) => ['ACTIVE', 'GRACE'].includes(l.state)), q = b.leases.filter((l) => l.state === 'QUEUED'), past = b.leases.filter((l) => ['ENDED', 'REVOKED'].includes(l.state))
     const lease = (l) => `<div><div class="t"><b>${esc(l.name)}</b> <span class="pill ${l.state === 'ACTIVE' ? 'ok' : l.state === 'GRACE' ? 'wn' : ''}">${l.state}</span>${l.ext_pending ? ' <span class="pill wn">extension requested</span>' : ''}
-      <div class="mu sm">${esc(l.purpose)} · ${IST(l.start)} – ${IST(l.end)} IST${l.state === 'ENDED' ? ' · ' + esc(l.ended_reason) : ''}</div></div>
-      <span class="row">${l.ext_pending ? `<button data-ext="${l.id}:1">Approve +1h</button><button class="s" data-ext="${l.id}:0">Decline</button>` : ''}${['QUEUED', 'ACTIVE', 'GRACE'].includes(l.state) ? `<button class="d" data-end="${l.id}">End</button>` : ''}</span></div>`
-    app.innerHTML = `<header><b>GPU Slot · Admin</b><span class="row"><a href="#/">Public page</a><button class="s" id="out">Sign out</button></span></header>${gpuCard(b.gpu)}
+      <div class="mu sm">${esc(l.purpose)} · ${esc(l.email || '')}</div><div class="mu sm">${IST(l.start)} – ${IST(l.end)} IST${l.state === 'ENDED' || l.state === 'REVOKED' ? ' · ' + esc(l.ended_reason) : ''}${l.state === 'QUEUED' && !l.claimed ? ' · waiting for the guest to open their page' : ''}</div></div>
+      <span class="row">${l.ext_pending ? `<button data-ext="${l.id}:1">Approve +1h</button><button class="s" data-ext="${l.id}:0">Decline</button>` : ''}${['QUEUED', 'ACTIVE', 'GRACE'].includes(l.state) ? `<button class="s" data-adj="${l.id}:30" title="Add 30 minutes">+30m</button><button class="s" data-adj="${l.id}:-30" title="Remove 30 minutes">−30m</button><button class="s" data-reissue="${l.id}">New key</button><button class="s" data-block="${esc(l.email || '')}">Block</button><button class="d" data-end="${l.id}">End</button>` : ''}</span></div>`
+    app.innerHTML = `<header><b>GPU Slot · Admin</b><span class="row"><a href="#/">Public page</a><button class="s" id="out">Sign out</button></span></header><div id="gpu">${gpuCard(b.gpu)}</div>
     <div class="card"><h2>Requests waiting (${b.pending.length})</h2>${b.pending.length ? `<div class="list">${b.pending.map((r) => `<div><div class="t"><b>${esc(r.name)}</b> <span class="mu sm">${esc(r.email)}</span><div>${esc(r.purpose)}</div><div class="mu sm">wants ${r.hours} h${r.preferred_start ? ' from ' + IST(r.preferred_start) : ''}</div></div>
       <span class="row"><input type="number" step="0.25" min="0.25" value="${r.hours}" style="width:5.5rem" id="h${r.id}" aria-label="Hours to grant"><button data-ok="${r.id}">Approve</button><button class="s" data-no="${r.id}">Deny</button></span></div>`).join('')}</div>` : '<p class="mu">Nothing waiting.</p>'}</div>
     <div class="card"><h2>Now</h2>${act_.length ? `<div class="list">${act_.map(lease).join('')}</div>` : '<p class="mu">GPU is free.</p>'}${b.jobs.length ? `<h2 style="margin-top:1rem">Running jobs</h2><div class="list">${b.jobs.map((j) => `<div><span class="t"><code>${esc(j.command.slice(0, 100))}</code> <span class="mu sm">#${j.id} lease ${j.lease_id}</span></span><button class="d" data-kill="${j.id}">Kill</button></div>`).join('')}</div>` : ''}</div>
     <div class="card"><h2>Queue (${q.length})</h2>${q.length ? `<div class="list">${q.map(lease).join('')}</div>` : '<p class="mu">Empty.</p>'}</div>
     <div class="card"><h2>Recent</h2>${past.length ? `<div class="list">${past.map(lease).join('')}</div>` : '<p class="mu">Nothing in the last 24 h.</p>'}</div>
+    <div class="card"><h2>Settings</h2><form id="sf" class="grid2">${Object.entries(b.settings).map(([k, v]) => `<label>${esc(k.replace(/_/g, ' '))}<input name="${k}" type="number" step="any" min="${b.limits[k][0]}" max="${b.limits[k][1]}" value="${v}"></label>`).join('')}
+      <div style="grid-column:1/-1"><button>Save settings</button> <span class="mu sm">${b.mail ? 'Email alerts on.' : 'Email alerts are off (set GS_SMTP_* on the server).'} ${b.totp ? '2FA on.' : '2FA off.'}</span></div></form></div>
+    ${b.blocked.length ? `<div class="card"><h2>Blocked emails</h2><div class="list">${b.blocked.map((x) => `<div><span>${esc(x.email)}</span><button class="s" data-unblock="${esc(x.email)}">Unblock</button></div>`).join('')}</div></div>` : ''}
     <div class="card"><h2>Audit log</h2><div class="list">${b.audit.map((a) => `<div><span>${esc(a.action)} <span class="mu">${esc(a.detail)}</span></span><span class="mu sm">${IST(a.ts)}</span></div>`).join('')}</div></div>`
     $('#out').onclick = act(async () => { await api('/api/admin/logout', {}); clearInterval(timer); login() })
     document.querySelectorAll('[data-ok]').forEach((x) => x.onclick = act(async () => { await api(`/api/admin/requests/${x.dataset.ok}/approve`, { hours: +$('#h' + x.dataset.ok).value }); draw() }))
     document.querySelectorAll('[data-no]').forEach((x) => x.onclick = act(async () => { const reason = prompt('Reason (shown to the guest)', '') ; if (reason === null) return; await api(`/api/admin/requests/${x.dataset.no}/deny`, { reason }); draw() }))
     document.querySelectorAll('[data-end]').forEach((x) => x.onclick = act(async () => { if (confirm('End this slot now? Running jobs will be stopped.')) { await api(`/api/admin/leases/${x.dataset.end}/end`, {}); draw() } }))
     document.querySelectorAll('[data-ext]').forEach((x) => x.onclick = act(async () => { const [id, a] = x.dataset.ext.split(':'); await api(`/api/admin/leases/${id}/extension`, { approve: a === '1' }); draw() }))
+    document.querySelectorAll('[data-adj]').forEach((x) => x.onclick = act(async () => { const [id, m] = x.dataset.adj.split(':'); await api(`/api/admin/leases/${id}/adjust`, { minutes: +m }); draw() }))
+    document.querySelectorAll('[data-reissue]').forEach((x) => x.onclick = act(async () => { if (confirm('Issue a new key? The old key stops working immediately.')) { await api(`/api/admin/leases/${x.dataset.reissue}/reissue-key`, {}); toast('New key ready. The guest can reveal it on their page.'); draw() } }))
+    document.querySelectorAll('[data-block]').forEach((x) => x.onclick = act(async () => { if (confirm(`Block ${x.dataset.block}? Their live slot ends and they cannot request again.`)) { await api('/api/admin/block', { email: x.dataset.block }); draw() } }))
+    document.querySelectorAll('[data-unblock]').forEach((x) => x.onclick = act(async () => { await api('/api/admin/unblock', { email: x.dataset.unblock }); draw() }))
+    $('#sf').onsubmit = act(async (e) => { e.preventDefault(); const v = {}; new FormData(e.target).forEach((val, k) => v[k] = +val); await api('/api/admin/settings', { values: v }); toast('Settings saved'); draw() })
     document.querySelectorAll('[data-kill]').forEach((x) => x.onclick = act(async () => { if (confirm('Kill this job?')) { await api(`/api/admin/jobs/${x.dataset.kill}/kill`, {}); draw() } })) }
-  const login = () => { clearInterval(timer); app.innerHTML = `<header><a href="#/">← Home</a></header><form class="card" id="lf" style="max-width:380px;margin:2rem auto;display:grid;gap:.8rem"><h2>Admin sign in</h2><label>Password<input type="password" name="p" required autocomplete="current-password" autofocus></label><button>Sign in</button></form>`
-    $('#lf').onsubmit = act(async (e) => { e.preventDefault(); await api('/api/admin/login', { password: new FormData(e.target).get('p') }); adminPage() }) }
+  const login = async () => { clearInterval(timer); const info = await api('/api/admin/login-info').catch(() => ({}))
+    app.innerHTML = `<header><a href="#/">← Home</a></header><form class="card" id="lf" style="max-width:380px;margin:2rem auto;display:grid;gap:.8rem"><h2>Admin sign in</h2><label>Password<input type="password" name="p" required autocomplete="current-password" autofocus></label>${info.totp ? '<label>6-digit code<input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>' : ''}<button>Sign in</button></form>`
+    $('#lf').onsubmit = act(async (e) => { e.preventDefault(); const f = new FormData(e.target); await api('/api/admin/login', { password: f.get('p'), code: f.get('code') || '' }); adminPage() }) }
   await draw().catch((e) => toast(e.message, true)); if ($('#out')) timer = setInterval(() => draw().catch(() => {}), 4000)
 }
 </script></body></html>
