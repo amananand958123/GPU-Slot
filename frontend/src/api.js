@@ -18,16 +18,13 @@ export const api = {
   createUser: (username) => post('/api/users', { username }),
   usage: (userId) => req(`/api/users/${userId}/usage`),
   gpus: () => req('/api/gpus'),
-  bookings: (gpuId, from, to) =>
-    req(`/api/bookings?gpuId=${gpuId}&from=${from.toISOString()}&to=${to.toISOString()}&size=200`).then((p) => p.content),
-  book: (userId, gpuId, startAt, endAt) => post('/api/bookings', { userId, gpuId, startAt, endAt }),
+  history: (gpuId, minutes = 5) => req(`/api/gpus/${gpuId}/history?minutes=${minutes}`),
+  /** Bookings overlapping [fromMs, toMs); each gets epoch-ms fields s and e. */
+  bookings: (gpuId, fromMs, toMs) =>
+    req(`/api/bookings?gpuId=${gpuId}&from=${new Date(fromMs).toISOString()}&to=${new Date(toMs).toISOString()}&size=200`)
+      .then((p) => p.content.map((b) => ({ ...b, s: Date.parse(b.startAt), e: Date.parse(b.endAt) }))),
+  book: (userId, gpuId, startMs, endMs) =>
+    post('/api/bookings', { userId, gpuId, startAt: new Date(startMs).toISOString(), endAt: new Date(endMs).toISOString() }),
   cancel: (id) => req(`/api/bookings/${id}`, { method: 'DELETE' }),
   joinWaitlist: (userId, gpuId, wantedHours) => post('/api/waitlist', { userId, gpuId, wantedHours }),
 }
-
-// The lab runs on IST; the backend stores and returns UTC.
-const IST_MS = 5.5 * 3600e3
-export const fmt = (iso) =>
-  new Date(iso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })
-export const istMidnight = (offsetDays = 0) =>
-  Math.floor((Date.now() + IST_MS) / 864e5) * 864e5 - IST_MS + offsetDays * 864e5

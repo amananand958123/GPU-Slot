@@ -18,7 +18,10 @@ Agent (on the GPU server): `GPUSLOT_URL=http://<backend> GPUSLOT_TOKEN=dev-agent
 ```bash
 cd frontend && npm install && npm run dev     # http://localhost:5173, talks to :8080 (override with VITE_API_URL)
 ```
-Dashboard (live GPU cards over STOMP), Bookings (7-day IST timeline, book, cancel, waitlist), My usage (weekly quota bar), alerts banner.
+- **Dashboard:** live GPU cards (utilization chart filled from recent history, memory, temperature), who has each GPU and until when, a 24-hour availability strip, and "Free right now / your next booking / your week" tiles.
+- **Booking panel:** pick GPU, day, start and duration; it shows the slot on that day's timeline, tells you immediately if it clashes or exceeds your quota, and can find the next free slot or join the waitlist.
+- **Schedule:** 7-day timeline per GPU (click a day to book). **My bookings:** quota and upcoming bookings with two-step cancel.
+- Alerts arrive as toasts. Dark mode, keyboard and screen-reader labels, mobile layout.
 No login yet: pick or add a user in the header.
 
 ## API
@@ -26,6 +29,7 @@ No login yet: pick or add a user in the header.
 |---|---|
 | `POST /api/users` `{username, weeklyQuotaHours?}` | create user |
 | `GET /api/gpus` | GPUs with latest metrics + current booking |
+| `GET /api/gpus/{id}/history?minutes=5` | recent samples (fills the charts on page load) |
 | `GET /api/bookings?gpuId=&from=&to=&page=&size=` | calendar window (paginated) |
 | `POST /api/bookings` `{userId,gpuId,startAt,endAt}` | 201, **409** overlap, **422** over weekly quota, 400 invalid |
 | `DELETE /api/bookings/{id}` | cancel, freed time goes to the fair-share waitlist |

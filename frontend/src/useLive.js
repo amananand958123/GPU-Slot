@@ -1,13 +1,22 @@
 import { Client } from '@stomp/stompjs'
-import { useEffect, useState } from 'react'
-import { WS_URL } from './api'
+import { useEffect, useRef, useState } from 'react'
+import { api, WS_URL } from './api'
 
-/** Subscribes to live GPU metrics and alerts over STOMP. series[gpuId] = last 60 samples. */
-export function useLive(gpus, userId) {
+/**
+ * Live GPU metrics over STOMP. series[gpuId] = last 60 samples (history is loaded first so charts are never empty).
+ * onAlert(message) is called for alerts addressed to this user and for lab-wide admin alerts.
+ */
+export function useLive(gpus, userId, onAlert) {
   const [series, setSeries] = useState({})
-  const [alerts, setAlerts] = useState([])
   const [connected, setConnected] = useState(false)
+  const alertRef = useRef(onAlert)
+  useEffect(() => { alertRef.current = onAlert })
   const ids = gpus.map((g) => g.id).join(',')
+
+  useEffect(() => {
+    ids.split(',').filter(Boolean).forEach((id) =>
+      api.history(id).then((h) => setSeries((s) => ({ ...s, [id]: [...h, ...(s[id] ?? [])].slice(-60) }))).catch(() => {}))
+  }, [ids])
 
   useEffect(() => {
     const client = new Client({
@@ -20,9 +29,9 @@ export function useLive(gpus, userId) {
             const p = JSON.parse(m.body)
             setSeries((s) => ({ ...s, [id]: [...(s[id] ?? []).slice(-59), p] }))
           }))
-        const onAlert = (m) => setAlerts((a) => [{ ...JSON.parse(m.body), id: crypto.randomUUID() }, ...a].slice(0, 20))
-        client.subscribe('/topic/alerts/admin', onAlert)   // no login yet, so everyone sees lab-wide alerts
-        if (userId) client.subscribe(`/topic/alerts/${userId}`, onAlert)
+        const handle = (m) => alertRef.current?.(JSON.parse(m.body).message)
+        client.subscribe('/topic/alerts/admin', handle)   // no login yet, so everyone sees lab-wide alerts
+        if (userId) client.subscribe(`/topic/alerts/${userId}`, handle)
       },
       onWebSocketClose: () => setConnected(false),
     })
@@ -30,5 +39,5 @@ export function useLive(gpus, userId) {
     return () => { client.deactivate() }
   }, [ids, userId])
 
-  return { series, alerts, connected, dismiss: (id) => setAlerts((a) => a.filter((x) => x.id !== id)) }
+  return { series, connected }
 }

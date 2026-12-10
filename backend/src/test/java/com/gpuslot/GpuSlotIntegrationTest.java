@@ -182,6 +182,17 @@ class GpuSlotIntegrationTest {
         assertThat(samples.count()).isEqualTo(1);
     }
 
+    @Test
+    void historyReturnsRecentSamples() throws Exception {
+        metrics.ingest(payload(null));
+        Long id = gpus.findAll().get(0).getId();
+        HttpResponse<String> r = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                URI.create("http://localhost:" + port + "/api/gpus/" + id + "/history?minutes=5")).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(r.statusCode()).isEqualTo(200);
+        assertThat(r.body()).contains("\"util\":80");
+    }
+
     private HttpResponse<String> post(String path, String json, String agentToken) throws Exception {
         HttpRequest.Builder r = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
                 .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json));

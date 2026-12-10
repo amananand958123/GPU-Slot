@@ -57,6 +57,16 @@ class ApiController {
                 bookings.currentFor(g.getId()))).toList();
     }
 
+    /** Recent samples so a freshly opened dashboard shows a filled chart instead of one dot. */
+    @GetMapping("/gpus/{id}/history")
+    List<GpuMetric> history(@PathVariable Long id, @RequestParam(defaultValue = "5") int minutes) {
+        Gpu g = gpus.findById(id).orElseThrow(() -> new Errors.NotFound("gpu " + id));
+        Instant since = Instant.now().minus(Math.min(Math.max(minutes, 1), 60), ChronoUnit.MINUTES);
+        return samples.findByGpuIdAndTsAfterOrderByTsAsc(id, since).stream()
+                .map(s -> new GpuMetric(id, g.getIdx(), s.getUtilPct(), s.getMemUsedMb(), s.getMemTotalMb(), s.getTempC(), s.getTs()))
+                .toList();
+    }
+
     @GetMapping("/bookings")
     Page<BookingView> listBookings(@RequestParam Long gpuId,
                                    @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant from,
