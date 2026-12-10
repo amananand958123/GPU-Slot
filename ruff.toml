@@ -1,0 +1,4 @@
+line-length = 400          # the code is deliberately dense; this config lints for bugs, not width
+target-version = "py312"
+[lint]
+select = ["F", "E9", "B"]  # pyflakes (unused/undefined names), syntax errors, bugbear (likely bugs)

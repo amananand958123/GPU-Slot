@@ -7,8 +7,21 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12", cache: pip, cache-dependency-path: "server/requirements*.txt" }
-      - run: pip install -r requirements.txt -r requirements-dev.txt && python -m pytest -q
+      - run: pip install -r requirements-dev.txt ruff pip-audit
         working-directory: server
+      - run: ruff check server sdk                         # unused names, undefined names, likely bugs
+      - run: pip-audit -r server/requirements.txt          # known vulnerabilities in the pinned runtime dependencies
+      - run: python -m pytest -q                           # unit, API, SDK/CLI/MCP and property-based scheduler tests
+        working-directory: server
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t gpuslot server
+      - run: |
+          docker run -d --name gs -p 8100:8100 -e GS_ADMIN_PASSWORD=ci-only gpuslot
+          for i in $(seq 1 20); do curl -fsS localhost:8100/healthz && break || sleep 1; done
+          curl -fsS localhost:8100/api/status
   v1-backend:
     runs-on: ubuntu-latest
     steps:

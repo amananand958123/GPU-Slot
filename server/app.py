@@ -1,6 +1,6 @@
 """GPU Slot v2: guests request time, the admin approves, the guest's AI agent gets a time-boxed API key and runs jobs.
 One process, SQLite, no external services. The lease timer (tick) is the source of truth; nothing trusts a client clock."""
-import base64, hashlib, hmac, os, pwd, re, secrets, shutil, signal, smtplib, sqlite3, struct, subprocess, sys, threading, time
+import asyncio, base64, hashlib, hmac, ipaddress, json, os, pwd, re, secrets, shutil, signal, smtplib, sqlite3, struct, subprocess, sys, threading, time, urllib.request
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from email.message import EmailMessage
@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Cookie, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import MutableHeaders
 
 E = os.environ.get
 DB_PATH = E("GS_DB", "gpuslot.db")
@@ -27,13 +29,17 @@ MAX_JOBS, MAX_UPLOAD = 4, int(E("GS_MAX_UPLOAD", 50 * 1024 * 1024))
 MAX_PROCS, MAX_FILE_GB = int(E("GS_MAX_PROCS", 2048)), float(E("GS_MAX_FILE_GB", 100))
 MAX_DISK_GB, MAX_RAM_GB, MAX_LOG_MB = float(E("GS_MAX_DISK_GB", 200)), float(E("GS_MAX_RAM_GB", 300)), float(E("GS_MAX_LOG_MB", 256))
 WD_INTERVAL, DISK_INTERVAL = float(E("GS_WD_INTERVAL", 10)), float(E("GS_DISK_INTERVAL", 60))
+PUSH_URL, METRICS_TOKEN, KEY_RATE = E("GS_ADMIN_NTFY", ""), E("GS_METRICS_TOKEN", ""), int(E("GS_KEY_RATE", 600))   # ntfy-style push URL; /metrics bearer token; API calls per minute per key
+MAX_QUEUED_JOBS = 20
+MINER_PORTS = {3333, 4444, 5555, 7777, 14433, 14444, 45560, 45700}      # common mining-pool ports (only flagged for public destinations)
+MINERS = ("xmrig", "ethminer", "nbminer", "t-rex", "trex", "phoenixminer", "lolminer", "cpuminer", "minerd", "nanominer", "gminer", "teamredminer", "bzminer")
 
 # Settings the admin can change at runtime (stored in the DB; env gives the defaults).
 DEFAULTS = dict(max_hours=float(E("GS_MAX_HOURS", 8)), min_hours=float(E("GS_MIN_HOURS", 0.25)), ext_step_hours=float(E("GS_EXT_STEP_HOURS", 1)),
                 max_ext=int(E("GS_MAX_EXT", 2)), grace_seconds=int(E("GS_GRACE_SECONDS", 600)), warn_seconds=int(E("GS_WARN_SECONDS", 600)),
-                claim_minutes=int(E("GS_CLAIM_MINUTES", 60)), max_pending=int(E("GS_MAX_PENDING", 40)))
+                claim_minutes=int(E("GS_CLAIM_MINUTES", 60)), max_pending=int(E("GS_MAX_PENDING", 40)), frozen=0)
 LIMITS = dict(max_hours=(0.25, 48), min_hours=(0.001, 2), ext_step_hours=(0.25, 8), max_ext=(0, 10), grace_seconds=(30, 3600),
-              warn_seconds=(30, 3600), claim_minutes=(5, 1440), max_pending=(1, 500))
+              warn_seconds=(30, 3600), claim_minutes=(5, 1440), max_pending=(1, 500), frozen=(0, 1))
 
 OFFSET = [0]                                          # tests move the clock with this
 def now() -> int: return int(time.time()) + OFFSET[0]
@@ -52,8 +58,19 @@ create table if not exists sessions(token text primary key, expires integer);
 create table if not exists settings(k text primary key, v text);
 create table if not exists blocked(email text primary key, created integer);
 """
-COLUMNS = [("leases", "claimed", "integer default 0"), ("leases", "approved_at", "integer"), ("leases", "seen_at", "integer"),
-           ("jobs", "kill_at", "integer")]
+def add_col(table, col, ddl):
+    if col in [r["name"] for r in q(f"pragma table_info({table})")]: return False
+    ex(f"alter table {table} add column {col} {ddl}"); return True
+
+def _m1():    # columns that earlier releases added in place; safe to run on a database that already has them
+    if add_col("leases", "claimed", "integer default 0"): ex("update leases set claimed=1")    # leases that predate claiming count as claimed
+    add_col("leases", "approved_at", "integer"); add_col("leases", "seen_at", "integer"); add_col("jobs", "kill_at", "integer")
+
+def _m2():    # queued jobs, acceptable-use stamp, tamper-evident audit log, outbound-connection log
+    add_col("jobs", "env", "text"); add_col("requests", "aup_at", "integer"); add_col("audit", "hash", "text")
+    with LOCK: db.executescript("create table if not exists conns(lease_id integer, ip text, port integer, first integer, last integer, flagged integer default 0, primary key(lease_id, ip, port));")
+
+MIGRATIONS = [_m1, _m2]       # append-only. PRAGMA user_version records how many have run, so each runs once per database.
 LOCK, db = threading.RLock(), None
 PROCS: dict[int, subprocess.Popen] = {}               # job id -> child (only for jobs started by this process)
 
@@ -66,10 +83,8 @@ def connect(path=None):
     db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("pragma journal_mode=wal"); db.executescript(SCHEMA)
-    for table, col, ddl in COLUMNS:                      # additive migration: safe on the live database
-        if col not in [r["name"] for r in q(f"pragma table_info({table})")]:
-            ex(f"alter table {table} add column {col} {ddl}")
-            if col == "claimed": ex("update leases set claimed=1")   # leases that predate claiming count as claimed
+    v = db.execute("pragma user_version").fetchone()[0]
+    for i, m in enumerate(MIGRATIONS[v:], v + 1): m(); db.execute(f"pragma user_version={i}")
     (WORK / "logs").mkdir(parents=True, exist_ok=True)
 
 def q(sql, *a):
@@ -96,19 +111,50 @@ def send_mail(to, subject, body):
     if SMTP["host"] and to: threading.Thread(target=_send, args=(to, subject, body), daemon=True).start()
 NOTIFY = send_mail                                      # tests swap this out
 
+def _push(title, body):
+    try: urllib.request.urlopen(urllib.request.Request(PUSH_URL, data=body.encode(), headers={"Title": title.encode("ascii", "ignore").decode()}), timeout=10).close()
+    except Exception as e: print("push failed:", e, flush=True)
+PUSH = lambda title, body: threading.Thread(target=_push, args=(title, body), daemon=True).start()     # tests swap this out
+
+def tell_admin(title, body):
+    """Email and/or a phone push (GS_ADMIN_NTFY = an ntfy.sh topic URL). Both are optional and inert until configured."""
+    if ADMIN_EMAIL: NOTIFY(ADMIN_EMAIL, title, body)
+    if PUSH_URL: PUSH(title, body)
+
 NOTIFY_KINDS = {"started", "ending_soon", "grace_started", "ended", "extended", "unclaimed"}
 def event(lid, kind, msg=""):
     ex("insert into events(lease_id,ts,kind,msg) values(?,?,?,?)", lid, now(), kind, msg)
     if kind in NOTIFY_KINDS:
         r = q1("select r.email, r.name, r.gtoken from leases l join requests r on r.id=l.request_id where l.id=?", lid)
         if r: NOTIFY(r["email"], "GPU Slot: " + msg, f"Hi {r['name']},\n\n{msg}\n\nYour page: {PUBLIC_URL}/#/g/{r['gtoken']}\n")
-    if kind == "extension_requested" and ADMIN_EMAIL: NOTIFY(ADMIN_EMAIL, "GPU Slot: extension waiting", f"Lease {lid} asked for more time. {PUBLIC_URL}/#/admin")
-def audit(actor, action, detail=""): ex("insert into audit(ts,actor,action,detail) values(?,?,?,?)", now(), actor, action, detail)
+    if kind == "extension_requested": tell_admin("GPU Slot: extension waiting", f"Lease {lid} asked for more time. {PUBLIC_URL}/#/admin")
+def audit(actor, action, detail=""):
+    """Each row stores a hash of itself and the previous row, so editing or deleting a middle row is detectable (verify_audit).
+    ponytail: someone with write access to the whole database can recompute the chain; keep the head hash off-box if that matters."""
+    with LOCK:
+        prev = (q1("select hash from audit where hash is not null order by id desc limit 1") or {}).get("hash", ""); t = now()
+        ex("insert into audit(ts,actor,action,detail,hash) values(?,?,?,?,?)", t, actor, action, detail, sha(f"{prev}|{t}|{actor}|{action}|{detail}"))
+
+def verify_audit():
+    """id of the first row that does not match its hash chain, or None if the log is intact."""
+    prev = ""
+    for r in q("select id,ts,actor,action,detail,hash from audit where hash is not null order by id"):
+        if r["hash"] != sha(f"{prev}|{r['ts']}|{r['actor']}|{r['action']}|{r['detail']}"): return r["id"]
+        prev = r["hash"]
 def sha(s): return hashlib.sha256(s.encode()).hexdigest()
 
 # ---------- scheduling ----------
 def busy(): return q("select * from leases where state in ('ACTIVE','GRACE')")
 def running(lid): return q("select * from jobs where lease_id=? and state='RUNNING'", lid)
+
+def schedule():
+    """Estimated (start, end) of each queued lease: after the current holder and whoever is queued ahead of it.
+    A stored start is only "not before"; showing it raw would put two guests in the same hour. Unclaimed slots do not push anyone back."""
+    t, est = max([now()] + [x["end"] for x in busy()]), {}
+    for x in q("select id,start,end,claimed from leases where state='QUEUED' order by start,id"):
+        s = max(t, x["start"]); est[x["id"]] = (s, s + x["end"] - x["start"])
+        if x["claimed"]: t = est[x["id"]][1]
+    return est
 
 def next_start(preferred, hours):
     """Earliest time at or after `preferred` where `hours` fits between existing leases (fills gaps, not just the tail)."""
@@ -156,6 +202,7 @@ def _killpg(pid, sig):
 
 def kill_job(J, why="killed"):
     """SIGTERM now; the DB remembers when to escalate to SIGKILL, so a server restart cannot let a stubborn job survive."""
+    if J["state"] == "QUEUED": ex("update jobs set state='CANCELLED', ended=? where id=?", now(), J["id"]); return
     if J["state"] != "RUNNING": return
     ex("update jobs set state='KILLED', ended=?, kill_at=? where id=?", now(), now() + KILL_GRACE, J["id"])
     _killpg(J["pid"], signal.SIGTERM)
@@ -174,19 +221,25 @@ def alive(pid):
     try: return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"    # a zombie is finished
     except OSError: return True
 
+def finish(J, rc):
+    """A job ended by itself. rc None means we lost the exit code (see reap), which is reported as FINISHED rather than guessed."""
+    st = "FINISHED" if rc is None else "SUCCEEDED" if rc == 0 else "FAILED"
+    ex("update jobs set state=?, exit_code=?, ended=? where id=? and state='RUNNING'", st, rc, now(), J["id"])
+    event(J["lease_id"], "job_finished", f"Job {J['id']} {st.lower()}" + ("" if rc is None else f" (exit {rc})"))
+
 def reap():
     for jid, p in list(PROCS.items()):
         rc = p.poll()
         if rc is not None:
-            del PROCS[jid]
-            ex("update jobs set state=?, exit_code=?, ended=? where id=? and state='RUNNING'", "SUCCEEDED" if rc == 0 else "FAILED", rc, now(), jid)
+            del PROCS[jid]; J = q1("select id, lease_id, state from jobs where id=?", jid)
+            if J and J["state"] == "RUNNING": finish(J, rc)
     for J in q("select j.*, l.workdir from jobs j join leases l on l.id=j.lease_id where j.state='RUNNING'"):
         if J["id"] in PROCS or alive(J["pid"]): continue
         # Started before a server restart, so we have no handle on it. Its wrapper left the real exit code in a file.
         ef = Path(J["workdir"] or "/nonexistent") / f".job-{J['id']}.exit"
         try: rc = int(ef.read_text().strip())
         except (OSError, ValueError): rc = None
-        ex("update jobs set state=?, exit_code=?, ended=? where id=?", "FINISHED" if rc is None else "SUCCEEDED" if rc == 0 else "FAILED", rc, now(), J["id"])
+        finish(J, rc)
 
 def tick():
     with LOCK:
@@ -211,6 +264,11 @@ def tick():
         if not busy():
             nxt = q1("select * from leases where state='QUEUED' and claimed=1 and start<=? order by start,id limit 1", t)
             if nxt: activate(nxt)
+        ex("update jobs set state='CANCELLED', ended=? where state='QUEUED' and lease_id in (select id from leases where state in ('ENDED','REVOKED'))", t)
+        if not S("frozen"):                                              # jobs submitted before the slot began start now (and when a running one frees a place)
+            for L in q("select * from leases where state='ACTIVE'"):
+                for J in q("select * from jobs where lease_id=? and state='QUEUED' order by id limit ?", L["id"], max(0, MAX_JOBS - len(running(L["id"])))):
+                    ex("update jobs set state='RUNNING', started=? where id=?", t, J["id"]); launch(L, J["id"], J["command"], json.loads(J["env"] or "{}"))
         if RETAIN:                                                       # outputs stay downloadable for a day
             for L in q("select * from leases where state in ('ENDED','REVOKED') and cleaned=0 and ended_at<?", t - RETAIN):
                 shutil.rmtree(L["workdir"] or "/nonexistent", ignore_errors=True)
@@ -219,7 +277,15 @@ def tick():
 
 def start_job(L, command, env):
     if len(running(L["id"])) >= MAX_JOBS: raise api_err(429, "too_many_jobs", f"At most {MAX_JOBS} jobs at once.")
-    jid = ex("insert into jobs(lease_id,command,state,started) values(?,?,?,?)", L["id"], command, "RUNNING", now())
+    jid = ex("insert into jobs(lease_id,command,state,started,env) values(?,?,?,?,?)", L["id"], command, "RUNNING", now(), json.dumps(env or {}))
+    launch(L, jid, command, env); return jid
+
+def queue_job(L, command, env):
+    """Fire-and-forget: accepted before the slot starts, launched by tick() the moment it does."""
+    if q1("select count(*) c from jobs where lease_id=? and state='QUEUED'", L["id"])["c"] >= MAX_QUEUED_JOBS: raise api_err(429, "too_many_jobs", f"At most {MAX_QUEUED_JOBS} queued jobs.")
+    return ex("insert into jobs(lease_id,command,state,started,env) values(?,?,?,?,?)", L["id"], command, "QUEUED", now(), json.dumps(env or {}))
+
+def launch(L, jid, command, env):
     log = open(WORK / "logs" / f"job-{jid}.log", "wb")
     e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": L["workdir"], "USER": L["os_user"] or "", "TERM": "dumb", **(env or {}),
          "GPUSLOT_LEASE_END": str(L["end"])}
@@ -229,13 +295,43 @@ def start_job(L, command, env):
         cmd = user_cmd(L, ["prlimit", f"--nproc={MAX_PROCS}", f"--fsize={int(MAX_FILE_GB * 2**30)}", "--core=0", "--", "nice", "-n", "5"] + cmd)
     p = subprocess.Popen(cmd, cwd=L["workdir"], env=e, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     PROCS[jid] = p; ex("update jobs set pid=? where id=?", p.pid, jid)
-    return jid
 
 def user_cmd(L, argv):
     """Run argv as the lease's Linux user. File access for the API goes through this, so the OS (not path checks alone) decides."""
     if not ISOLATE: return argv
     pw = pwd.getpwnam(L["os_user"])
     return ["setpriv", "--reuid", str(pw.pw_uid), "--regid", str(pw.pw_gid), "--clear-groups", "--"] + argv
+
+def is_miner(comm): return comm.strip().lower().startswith(MINERS)
+
+def hex_ip(h):
+    """/proc/net/tcp stores each 32-bit word of the address little-endian."""
+    a = ipaddress.ip_address(b"".join(bytes.fromhex(h[i:i + 8])[::-1] for i in range(0, len(h), 8)))
+    return a.ipv4_mapped or a if a.version == 6 else a
+
+def scan_conns(lid, uid, tcp4, tcp6):
+    """Logs the public destinations a lease user is connected to. Returns the new ones on a mining-pool port.
+    This is visibility, not blocking: this container has no firewall tooling."""
+    flagged = []
+    for text in (tcp4, tcp6):
+        for line in text.splitlines()[1:]:
+            f = line.split()
+            if len(f) < 8 or f[3] not in ("01", "02") or int(f[7]) != uid: continue    # established or connecting, owned by this lease user
+            h, p = f[2].split(":"); ip, port = hex_ip(h), int(p, 16)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified: continue
+            if q1("select 1 x from conns where lease_id=? and ip=? and port=?", lid, str(ip), port):
+                ex("update conns set last=? where lease_id=? and ip=? and port=?", now(), lid, str(ip), port); continue
+            if q1("select count(*) c from conns where lease_id=?", lid)["c"] >= 500: continue      # a port scanner must not grow the table forever
+            bad = int(port in MINER_PORTS); ex("insert into conns values(?,?,?,?,?,?)", lid, str(ip), port, now(), now(), bad)
+            if bad: flagged.append((str(ip), port))
+    return flagged
+
+def scan_network(L):
+    try: uid = pwd.getpwnam(L["os_user"]).pw_uid; t4, t6 = Path("/proc/net/tcp").read_text(), Path("/proc/net/tcp6").read_text()
+    except (KeyError, OSError): return
+    for ip, port in scan_conns(L["id"], uid, t4, t6):
+        why = f"Connected to {ip}:{port}, a common crypto-mining pool port."
+        event(L["id"], "suspicious", why); audit("watchdog", "suspicious", f"lease {L['id']}: {why}"); tell_admin("GPU Slot: suspicious", f"Lease {L['id']}: {why}")
 
 def watchdog():
     """Kills jobs that blow a per-lease budget. Runs outside the DB lock (du/ps can be slow)."""
@@ -245,16 +341,19 @@ def watchdog():
     if disk: _wd_disk = time.monotonic()
     for L in busy():
         jobs = running(L["id"])
-        def trip(why):
+        def trip(why, kind="limit", L=L, jobs=jobs):
             for J in jobs: kill_job(J)
-            event(L["id"], "limit", why); audit("watchdog", "limit", f"lease {L['id']}: {why}")
+            event(L["id"], kind, why); audit("watchdog", kind, f"lease {L['id']}: {why}"); tell_admin(f"GPU Slot: {kind}", f"Lease {L['id']}: {why}")
         for J in jobs:
             f = WORK / "logs" / f"job-{J['id']}.log"
             if f.exists() and f.stat().st_size > MAX_LOG_MB * 2**20: trip(f"Job {J['id']} wrote more than {MAX_LOG_MB:g} MB of log output and was stopped."); break
-        if not jobs: continue
         if ISOLATE and L["os_user"]:
-            r = subprocess.run(["ps", "-u", L["os_user"], "-o", "rss="], capture_output=True, text=True).stdout.split()
-            if sum(int(x) for x in r) / 2**20 > MAX_RAM_GB: trip(f"Memory use passed {MAX_RAM_GB:g} GB; jobs were stopped."); continue
+            scan_network(L)
+            rows = [x.split(None, 1) for x in subprocess.run(["ps", "-u", L["os_user"], "-o", "rss=,comm="], capture_output=True, text=True).stdout.splitlines() if x.strip()]
+            if any(is_miner(r[-1]) for r in rows):     # kills everything the user owns: a miner may have been started by a job that already exited
+                subprocess.run(["pkill", "-KILL", "-u", L["os_user"]], capture_output=True); trip("A crypto-miner process was found and stopped.", "suspicious"); continue
+            if jobs and sum(int(r[0]) for r in rows) / 2**20 > MAX_RAM_GB: trip(f"Memory use passed {MAX_RAM_GB:g} GB; jobs were stopped."); continue
+        if not jobs: continue
         if disk and L["workdir"]:
             try: kb = int(subprocess.run(["du", "-sk", L["workdir"]], capture_output=True, text=True, timeout=30).stdout.split()[0])
             except Exception: continue
@@ -291,6 +390,7 @@ def pub(L):
 def short_name(n):
     p = n.split(); return p[0] + (f" {p[-1][0]}." if len(p) > 1 else "")
 
+LAST_TICK = [time.time()]
 _gpu = [0, None]
 def gpu_info():
     if now() - _gpu[0] < 3: return _gpu[1]
@@ -314,18 +414,37 @@ async def lifespan(app):
     stop = threading.Event()
     def loop():
         while not stop.wait(2):
-            try: tick(); watchdog(); backup()
+            try: tick(); watchdog(); backup(); LAST_TICK[0] = time.time()
             except Exception as e: print("tick error:", e, flush=True)
     if E("GS_TICK", "1") == "1": threading.Thread(target=loop, daemon=True).start()
     yield
     stop.set()
 
+HEADERS = {"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+           "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "Permissions-Policy": "camera=(), microphone=(), geolocation=()"}
+class SecurityHeaders:
+    """Plain ASGI middleware (not BaseHTTPMiddleware) so streaming responses and client disconnects behave."""
+    def __init__(self, app): self.app = app
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http": return await self.app(scope, receive, send)
+        path = scope["path"]
+        async def snd(m):
+            if m["type"] == "http.response.start":
+                h = MutableHeaders(scope=m)
+                if not path.startswith(("/docs", "/redoc")):                         # Swagger UI loads scripts from a CDN
+                    for k, v in HEADERS.items(): h[k] = v
+                h["Cache-Control"] = "no-store" if path.startswith(("/api", "/v1", "/metrics", "/healthz")) else "no-cache"   # static files revalidate, so a deploy is never masked
+            await send(m)
+        await self.app(scope, receive, snd)
+
 app = FastAPI(title="GPU Slot", lifespan=lifespan)
+app.add_middleware(SecurityHeaders)
 
 # --- public / guest ---
 class NewRequest(BaseModel):
     name: str; email: str; purpose: str; hours: float; preferred_start: Optional[int] = None
     website: str = ""                                     # honeypot: real users never see or fill this
+    agree: Optional[bool] = None                          # acceptable-use box. None = an older page that has no box (accepted, unstamped); False = refused
 
 HITS: dict[str, list[float]] = defaultdict(list)
 def too_many(key, limit, window):
@@ -334,13 +453,16 @@ def too_many(key, limit, window):
     if len(HITS[key]) >= limit: return True
     HITS[key].append(t); return False
 
+def notice():
+    b = q1("select v from settings where k='banner'"); return {"banner": b["v"] if b else "", "frozen": bool(S("frozen"))}
+
 @app.get("/api/status")
 def status():
     cur = q1("select l.*, r.name from leases l join requests r on r.id=l.request_id where l.state in ('ACTIVE','GRACE')")
-    queue = q("select l.start, l.end, r.name from leases l join requests r on r.id=l.request_id where l.state='QUEUED' order by l.start")
-    return {"now": now(), "gpu": gpu_info(), "max_hours": S("max_hours"), "min_hours": S("min_hours"),
-            "current": cur and {"who": short_name(cur["name"]), "ends": cur["end"], "state": cur["state"]},
-            "queue": [{"who": short_name(x["name"]), "start": x["start"], "end": x["end"]} for x in queue]}
+    queue, est = q("select l.id, l.start, l.end, r.name from leases l join requests r on r.id=l.request_id where l.state='QUEUED' order by l.start, l.id"), schedule()
+    return {"now": now(), "gpu": gpu_info(), "max_hours": S("max_hours"), "min_hours": S("min_hours"), **notice(),
+            "current": cur and {"who": short_name(cur["name"]), "start": cur["start"], "ends": cur["end"], "state": cur["state"]},
+            "queue": [{"who": short_name(x["name"]), "start": est[x["id"]][0], "end": est[x["id"]][1]} for x in queue]}
 
 @app.post("/api/requests", status_code=201)
 def new_request(r: NewRequest, request: Request):
@@ -351,14 +473,15 @@ def new_request(r: NewRequest, request: Request):
     if not (1 <= len(name) <= 80 and 3 <= len(purpose) <= 500): raise api_err(400, "invalid", "Name and purpose are required.")
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email): raise api_err(400, "invalid", "Enter a valid email.")
     if not S("min_hours") <= r.hours <= S("max_hours"): raise api_err(400, "invalid", f"Hours must be between {S('min_hours'):g} and {S('max_hours'):g}.")
+    if r.agree is False: raise api_err(400, "invalid", "Please accept the acceptable-use terms.")
     if q1("select 1 x from blocked where email=?", email): raise api_err(403, "blocked", "This email cannot request access.")
     if q1("select count(*) c from requests where status='PENDING'")["c"] >= S("max_pending"): raise api_err(503, "queue_full", "Too many requests waiting. Try again later.")
     if q1("select count(*) c from requests where email=? and status='PENDING'", email)["c"] >= 3:
         raise api_err(429, "too_many_pending", "You already have pending requests.")
     g = secrets.token_urlsafe(16)
-    ex("insert into requests(name,email,purpose,hours,preferred_start,status,gtoken,created) values(?,?,?,?,?,?,?,?)",
-       name, email, purpose, r.hours, r.preferred_start, "PENDING", g, now())
-    if ADMIN_EMAIL: NOTIFY(ADMIN_EMAIL, f"GPU Slot: request from {name}", f"{name} <{email}> wants {r.hours:g} h.\n{purpose}\n\n{PUBLIC_URL}/#/admin")
+    ex("insert into requests(name,email,purpose,hours,preferred_start,status,gtoken,created,aup_at) values(?,?,?,?,?,?,?,?,?)",
+       name, email, purpose, r.hours, r.preferred_start, "PENDING", g, now(), now() if r.agree else None)
+    tell_admin(f"GPU Slot: request from {name}", f"{name} <{email}> wants {r.hours:g} h.\n{purpose}\n\n{PUBLIC_URL}/#/admin")
     return {"gtoken": g}
 
 def guest_req(g):
@@ -373,10 +496,12 @@ def guest_req(g):
 def guest_view(g: str):
     r, L = guest_req(g)
     out = {"now": now(), "request": {k: r[k] for k in ("name", "purpose", "hours", "status", "deny_reason")}, "lease": pub(L),
-           "key_ready": bool(L and L["key_reveal"]), "jobs": [], "events": []}
+           "key_ready": bool(L and L["key_reveal"]), "jobs": [], "events": [],
+           **notice(), "can_download": bool(L and L["workdir"] and not L["cleaned"])}
     if L:
         out["jobs"] = q("select id,command,state,exit_code,started,ended from jobs where lease_id=? order by id desc limit 20", L["id"])
         out["events"] = q("select id,ts,kind,msg from events where lease_id=? order by id desc limit 20", L["id"])
+        if L["state"] == "QUEUED": out["lease"]["start"], out["lease"]["end"] = schedule()[L["id"]]
         if L["state"] == "QUEUED": out["position"] = q1("select count(*) c from leases where state='QUEUED' and (start,id)<(?,?)", L["start"], L["id"])["c"] + 1
     return out
 
@@ -467,16 +592,17 @@ def admin_logout(response: Response, gs_admin: Optional[str] = Cookie(None)):
 
 @app.get("/api/admin/board")
 def board(gs_admin: Optional[str] = Cookie(None)):
-    admin(gs_admin)
+    admin(gs_admin); est = schedule()
     return {"now": now(), "gpu": gpu_info(),
             "pending": q("select id,name,email,purpose,hours,preferred_start,created from requests where status='PENDING' order by id"),
-            "leases": [dict(pub(L), name=L["name"], purpose=L["purpose"], claimed=L["claimed"], email=L["email"]) for L in q(
+            "leases": [dict(pub(L), name=L["name"], purpose=L["purpose"], claimed=L["claimed"], email=L["email"], **({"start": est[L["id"]][0], "end": est[L["id"]][1]} if L["state"] == "QUEUED" else {})) for L in q(
                 """select l.*, r.name, r.purpose, r.email from leases l join requests r on r.id=l.request_id
                    where l.state in ('QUEUED','ACTIVE','GRACE') or l.ended_at>? order by l.start desc limit 30""", now() - 86400)],
             "jobs": q("select j.id,j.lease_id,j.command,j.started from jobs j where j.state='RUNNING'"),
             "audit": q("select ts,actor,action,detail from audit order by id desc limit 40"),
             "blocked": q("select email from blocked order by email"), "settings": {k: S(k) for k in DEFAULTS}, "limits": LIMITS,
-            "mail": bool(SMTP["host"]), "totp": bool(ADMIN_TOTP)}
+            "mail": bool(SMTP["host"]), "totp": bool(ADMIN_TOTP), "push": bool(PUSH_URL), **notice(), "tick_age": round(time.time() - LAST_TICK[0], 1),
+            "conns": q("select lease_id, ip, port, flagged from conns where lease_id in (select id from leases where state in ('ACTIVE','GRACE')) order by flagged desc, last desc limit 60")}
 
 class Approve(BaseModel): hours: Optional[float] = None; start: Optional[int] = None
 @app.post("/api/admin/requests/{rid}/approve")
@@ -584,11 +710,12 @@ def admin_kill(jid: int, gs_admin: Optional[str] = Cookie(None)):
     kill_job(J); audit("admin", "kill_job", str(jid)); return {"ok": True}
 
 # --- agent API (Bearer key) ---
-def lease_for(authorization, allow_ended=False):
+def lease_for(authorization, allow_ended=False, allow_queued=False):
     if not authorization or not authorization.lower().startswith("bearer "): raise api_err(401, "missing_key", "Send Authorization: Bearer <key>.")
     L = q1("select * from leases where key_hash=?", sha(authorization[7:].strip()))
     if not L: raise api_err(401, "invalid_key", "Unknown API key.")
-    if L["state"] == "QUEUED": raise api_err(403, "lease_not_active", f"Your slot starts at {L['start']} (unix).")
+    if too_many(f"key:{L['id']}", KEY_RATE, 60): raise api_err(429, "rate_limited", "Too many calls this minute. Poll less often.")
+    if L["state"] == "QUEUED" and not allow_queued: raise api_err(403, "lease_not_active", f"Your slot starts at {L['start']} (unix).")
     if L["state"] in ("ENDED", "REVOKED") and not allow_ended: raise api_err(403, "lease_ended", "Your slot has ended.")
     return L
 
@@ -599,14 +726,17 @@ class NewJob(BaseModel): command: str; env: Optional[dict[str, str]] = None
 @app.post("/v1/jobs", status_code=201)
 def v1_submit(j: NewJob, authorization: Optional[str] = Header(None)):
     with LOCK:
-        L = lease_for(authorization)
-        if L["state"] != "ACTIVE": raise api_err(403, "lease_in_grace", "Time is up; no new jobs. Extend or finish.")
+        L = lease_for(authorization, allow_queued=True)
+        if S("frozen"): raise api_err(403, "frozen", "The admin has paused new jobs for now.")
+        if L["state"] not in ("ACTIVE", "QUEUED"): raise api_err(403, "lease_in_grace", "Time is up; no new jobs. Extend or finish.")
         if not 1 <= len(j.command) <= 10000: raise api_err(400, "invalid", "Command required.")
-        return {"id": start_job(L, j.command, j.env)}
+        audit(f"lease {L['id']}", "job_submit", j.command[:120])
+        if L["state"] == "QUEUED": return {"id": queue_job(L, j.command, j.env), "state": "QUEUED"}
+        return {"id": start_job(L, j.command, j.env), "state": "RUNNING"}
 
 @app.get("/v1/jobs")
 def v1_jobs(authorization: Optional[str] = Header(None)):
-    return q("select id,command,state,exit_code,started,ended from jobs where lease_id=? order by id desc", lease_for(authorization, True)["id"])
+    return q("select id,command,state,exit_code,started,ended from jobs where lease_id=? order by id desc", lease_for(authorization, True, True)["id"])
 
 def own_job(L, jid):
     J = q1("select * from jobs where id=? and lease_id=?", jid, L["id"])
@@ -614,7 +744,7 @@ def own_job(L, jid):
     return J
 
 @app.get("/v1/jobs/{jid}")
-def v1_job(jid: int, authorization: Optional[str] = Header(None)): return own_job(lease_for(authorization, True), jid)
+def v1_job(jid: int, authorization: Optional[str] = Header(None)): return own_job(lease_for(authorization, True, True), jid)
 
 @app.get("/v1/jobs/{jid}/logs")
 def v1_logs(jid: int, offset: int = 0, authorization: Optional[str] = Header(None)):
@@ -622,7 +752,7 @@ def v1_logs(jid: int, offset: int = 0, authorization: Optional[str] = Header(Non
 
 @app.post("/v1/jobs/{jid}/kill")
 def v1_kill(jid: int, authorization: Optional[str] = Header(None)):
-    kill_job(own_job(lease_for(authorization), jid)); return {"ok": True}
+    kill_job(own_job(lease_for(authorization, allow_queued=True), jid)); audit("lease key", "job_kill", str(jid)); return {"ok": True}
 
 @app.post("/v1/lease/extend")
 def v1_extend(authorization: Optional[str] = Header(None)):
@@ -661,6 +791,77 @@ def v1_get(path: str, authorization: Optional[str] = Header(None)):
             while chunk := proc.stdout.read(65536): yield chunk
         finally: proc.stdout.close(); proc.wait()
     return StreamingResponse(stream(), media_type="application/octet-stream")
+
+@app.get("/v1/stream")
+async def v1_stream(request: Request, since: int = 0, authorization: Optional[str] = Header(None)):
+    """Server-sent events: the lease's events as they happen (same data as /v1/events, pushed). Ends once the lease is over and everything was sent."""
+    lid = lease_for(authorization, allow_ended=True, allow_queued=True)["id"]
+    async def gen():
+        last = since
+        while not await request.is_disconnected():
+            rows = await run_in_threadpool(q, "select id,ts,kind,msg from events where lease_id=? and id>? order by id", lid, last)
+            for r in rows: last = r["id"]; yield f"id: {r['id']}\nevent: {r['kind']}\ndata: {json.dumps(r)}\n\n"
+            if not rows and (await run_in_threadpool(q1, "select state from leases where id=?", lid))["state"] in ("ENDED", "REVOKED"): return
+            if not rows: yield ": ping\n\n"
+            await asyncio.sleep(2)
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+def archive_response(L):
+    """Everything in the workspace as one .tar.gz, read as the lease user."""
+    if not L["workdir"] or L["cleaned"] or not Path(L["workdir"]).exists(): raise api_err(404, "not_found", "There is no workspace to download.")
+    proc = subprocess.Popen(user_cmd(L, ["tar", "czf", "-", "-C", L["workdir"], "."]), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    def stream():
+        try:
+            while chunk := proc.stdout.read(65536): yield chunk
+        finally: proc.stdout.close(); proc.wait()
+    return StreamingResponse(stream(), media_type="application/gzip", headers={"Content-Disposition": f'attachment; filename="gpuslot-lease{L["id"]}.tar.gz"'})
+
+@app.get("/v1/archive")
+def v1_archive(authorization: Optional[str] = Header(None)): return archive_response(lease_for(authorization, allow_ended=True))
+
+@app.get("/api/guest/{g}/archive")
+def guest_archive(g: str):
+    _, L = guest_req(g)
+    if not L: raise api_err(404, "not_found")
+    return archive_response(L)
+
+@app.get("/api/guest/{g}/calendar.ics")
+def guest_ics(g: str):
+    _, L = guest_req(g)
+    if not L or L["state"] == "REVOKED": raise api_err(404, "not_found", "There is no slot to add.")
+    z = lambda t: time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(t))
+    if L["state"] == "QUEUED": L["start"], L["end"] = schedule()[L["id"]]
+    body = "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//GPU Slot//EN", "BEGIN:VEVENT", f"UID:lease-{L['id']}@gpuslot", f"DTSTAMP:{z(now())}",
+                         f"DTSTART:{z(L['start'])}", f"DTEND:{z(L['end'])}", "SUMMARY:GPU Slot (shared A100)", f"DESCRIPTION:Your page: {PUBLIC_URL}/#/g/{g}", "END:VEVENT", "END:VCALENDAR", ""])
+    return Response(body, media_type="text/calendar", headers={"Content-Disposition": 'attachment; filename="gpu-slot.ics"'})
+
+class Notice(BaseModel): frozen: bool; banner: str = ""
+@app.post("/api/admin/notice")
+def set_notice(n: Notice, gs_admin: Optional[str] = Cookie(None)):
+    """Kill switch: frozen stops new and queued jobs starting (running ones continue). The banner shows on every page."""
+    admin(gs_admin)
+    ex("insert or replace into settings values('frozen', ?)", "1" if n.frozen else "0"); ex("insert or replace into settings values('banner', ?)", n.banner.strip()[:300])
+    audit("admin", "notice", f"frozen={int(n.frozen)} banner={n.banner.strip()[:60]!r}"); return {"ok": True}
+
+@app.get("/api/admin/audit/verify")
+def audit_verify(gs_admin: Optional[str] = Cookie(None)):
+    admin(gs_admin); bad = verify_audit(); return {"ok": bad is None, "first_bad_id": bad, "entries": q1("select count(*) c from audit")["c"]}
+
+@app.get("/healthz")
+def healthz():
+    q1("select 1 x"); age = time.time() - LAST_TICK[0]; ok = E("GS_TICK", "1") != "1" or age < 30      # a stuck lease timer is the failure that matters
+    return JSONResponse({"ok": ok, "tick_age": round(age, 1)}, status_code=200 if ok else 503)
+
+@app.get("/metrics")
+def metrics(authorization: Optional[str] = Header(None), gs_admin: Optional[str] = Cookie(None)):
+    """Prometheus text format. Needs the admin cookie or GS_METRICS_TOKEN as a bearer token."""
+    if not (METRICS_TOKEN and hmac.compare_digest((authorization or "").encode(), f"Bearer {METRICS_TOKEN}".encode())): admin(gs_admin)
+    g, out = gpu_info(), []
+    for name, rows in (("leases", q("select state, count(*) c from leases group by state")), ("jobs", q("select state, count(*) c from jobs group by state"))):
+        out += [f"# TYPE gpuslot_{name} gauge"] + [f'gpuslot_{name}{{state="{r["state"]}"}} {r["c"]}' for r in rows]
+    out += ["# TYPE gpuslot_events_total counter"] + [f'gpuslot_events_total{{kind="{r["kind"]}"}} {r["c"]}' for r in q("select kind, count(*) c from events where kind in ('limit','suspicious','unclaimed') group by kind")]
+    out += [f"gpuslot_tick_age_seconds {time.time() - LAST_TICK[0]:.1f}"] + ([f"gpuslot_gpu_utilization_percent {g['util']}", f"gpuslot_gpu_memory_used_mib {g['mem_used']}"] if g else [])
+    return PlainTextResponse("\n".join(out) + "\n")
 
 STATIC = Path(__file__).parent / "static"
 @app.get("/AGENTS.md")

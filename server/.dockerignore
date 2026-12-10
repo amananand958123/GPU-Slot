@@ -1,0 +1,8 @@
+venv
+.venv
+__pycache__
+*.db*
+.env
+rollback
+test_*.py
+conftest.py

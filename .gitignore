@@ -1,7 +1,11 @@
-target/
-node_modules/
-dist/
-__pycache__/
 *.log
+*.pyc
 .DS_Store
 .env
+.hypothesis/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+dist/
+node_modules/
+target/

@@ -1,0 +1,10 @@
+services:
+  gpuslot:
+    build: .
+    ports: ["8100:8100"]
+    environment:
+      GS_ADMIN_PASSWORD: ${GS_ADMIN_PASSWORD:-change-me}     # set your own: GS_ADMIN_PASSWORD=... docker compose up
+      # GS_ISOLATE: "1"         # per-lease Linux users; needs root in the container
+      # GS_ADMIN_NTFY: https://ntfy.sh/your-secret-topic
+    volumes: [gpuslot-data:/data]
+volumes: { gpuslot-data: {} }
