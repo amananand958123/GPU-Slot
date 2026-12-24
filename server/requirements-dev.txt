@@ -1,4 +1,4 @@
 -r requirements.txt
 httpx==0.29.0
 pytest==9.2.0
-hypothesis==6.170.40
+hypothesis==6.177.1
